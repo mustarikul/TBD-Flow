@@ -1,0 +1,18 @@
+{
+  "version": "1.2.0",
+  "tag": "v1.2.0",
+  "publishedAt": "2026-12-29",
+  "url": "https://github.com/mustarikul/TBD-Flow/releases/tag/v1.2.0",
+  "apkName": "TBD-Flow-1.2.0.apk",
+  "apkUrl": "https://github.com/mustarikul/TBD-Flow/releases/download/v1.2.0/TBD-Flow-1.2.0.apk",
+  "apkSize": 0,
+  "changelog": [
+    "Portrait-first 2:3 poster overhaul across Discover, Torrent Detail, Vault Library, and Media screens with zero cropped movie artwork",
+    "Atmospheric blurred poster backdrops behind crisp uncropped 2:3 posters (hardware blur on Android 12+, soft downsampled wash on Android 8–11)",
+    "Adaptive aspect framing: 2:3 for Movies/TV/Anime, 1:1 for Music/Books, 4:3 for Games/Apps, with automatic Fit-over-blur for mismatched uploads",
+    "Responsive tablet layouts with 2–3 column card grids on Discover/Media/Filmography and a split Torrent Detail hero",
+    "Migrated repository and in-app updater feed to mustarikul/TBD-Flow (fresh signing key)",
+    "Modernized legacy screens to Material 3 Expressive tonal surfaces, segmented cards, pill buttons, tabular numerals, and dark-mode-safe status colors",
+    "Includes thumbnail lightbox, Download Split Button, floating BBCode toolbar, clean Expressive progress bar, and refreshed TBD app icon"
+  ]
+}

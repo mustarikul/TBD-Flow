@@ -1,0 +1,357 @@
+name: Signed Android APK Release
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify signing secrets are configured
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for var in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!var}" ]; then
+              echo "::error::Missing required repository secret: $var"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+          echo "All required signing secrets verified."
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Decode & verify release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_PATH="$RUNNER_TEMP/release-signing.keystore"
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_PATH"
+          if [ ! -s "$KEYSTORE_PATH" ]; then
+            echo "::error::Decoded keystore is empty. Check KEYSTORE_BASE64 secret formatting."
+            exit 1
+          fi
+          chmod 600 "$KEYSTORE_PATH"
+          echo "KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+
+          if ! keytool -list -keystore "$KEYSTORE_PATH" -storepass "$KEYSTORE_PASSWORD" >/dev/null 2>&1; then
+            echo "::error::Could not open keystore. Check KEYSTORE_BASE64 and KEYSTORE_PASSWORD."
+            exit 1
+          fi
+          if ! keytool -list -keystore "$KEYSTORE_PATH" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null 2>&1; then
+            echo "::error::Alias '$KEY_ALIAS' was not found in keystore. Check KEY_ALIAS."
+            exit 1
+          fi
+          echo "Keystore and alias verified successfully."
+
+      - name: Determine release version & versionCode
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "app/build.gradle.kts" ]; then
+            VERSION="$(grep -oE 'versionName\s*=\s*.*"([0-9]+\.[0-9]+\.[0-9]+[^"]*)"' app/build.gradle.kts | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^"]*' | head -n 1 || true)"
+          fi
+          if [ -z "${VERSION:-}" ] && [ -f "package.json" ]; then
+            VERSION="$(node -p "require('./package.json').version")"
+          fi
+          VERSION="${VERSION:-1.2.0}"
+          if [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          test -n "$VERSION"
+          VERSION_CODE="${GITHUB_RUN_NUMBER:-22}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Building signed Android APK v${VERSION} (code ${VERSION_CODE})"
+
+      - name: Build native Android project (if Gradle root project exists)
+        if: hashFiles('app/build.gradle.kts') != ''
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          APP_VERSION_NAME: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          ANDROID_SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "Using ANDROID_HOME=$ANDROID_SDK"
+          echo "ANDROID_HOME=$ANDROID_SDK" >> "$GITHUB_ENV"
+          yes | "$ANDROID_SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" >/dev/null || true
+          chmod +x ./gradlew
+          ./gradlew assembleRelease --no-daemon --stacktrace \
+            -Pandroid.injected.signing.store.file="$KEYSTORE_PATH" \
+            -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$KEY_PASSWORD"
+          RAW_APK="$(find app/build/outputs/apk/release -name '*.apk' ! -name '*unsigned*' | head -n 1)"
+          if [ -z "$RAW_APK" ] || [ ! -f "$RAW_APK" ]; then
+            echo "::error::Signed release APK was not generated."
+            ls -la app/build/outputs/apk/release || true
+            exit 1
+          fi
+          APKSIGNER="$(find "$ANDROID_SDK/build-tools" -name apksigner | sort -V | tail -n 1 || true)"
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose "$RAW_APK" | head -n 12
+          fi
+          mkdir -p release-artifacts
+          SIGNED_APK="release-artifacts/TBD-Flow-${VERSION}.apk"
+          cp "$RAW_APK" "$SIGNED_APK"
+          sha256sum "$SIGNED_APK" > "${SIGNED_APK}.sha256"
+          echo "Created signed native Android APK: $SIGNED_APK"
+
+      - name: Build web assets & wrap into signed Android APK via Capacitor 6
+        if: hashFiles('app/build.gradle.kts') == ''
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          if [ -f "package-lock.json" ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --legacy-peer-deps --no-audit --no-fund
+          fi
+          npm run build
+
+          # Ensure Android SDK platform 34 & build-tools are ready
+          ANDROID_SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "Using ANDROID_HOME=$ANDROID_SDK"
+          echo "ANDROID_HOME=$ANDROID_SDK" >> "$GITHUB_ENV"
+          yes | "$ANDROID_SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" >/dev/null || true
+
+          # Install Capacitor 6 temporarily (no permanent lockfile clutter)
+          npm install --no-save --legacy-peer-deps --no-audit --no-fund \
+            @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+
+          if [ ! -f "capacitor.config.json" ]; then
+            cat > capacitor.config.json <<EOF
+          {
+            "appId": "com.torrentbd.flow",
+            "appName": "TBD Flow",
+            "webDir": "dist",
+            "server": { "androidScheme": "https" }
+          }
+          EOF
+          fi
+
+          rm -rf android
+          npx cap add android
+          npx cap sync android
+
+          # Patch android/app/build.gradle for deterministic release signing + version
+          python3 - <<'PYEOF'
+          import os, re
+          path = "android/app/build.gradle"
+          with open(path, "r", encoding="utf-8") as f:
+              text = f.read()
+
+          version = os.environ["VERSION"]
+          version_code = os.environ["VERSION_CODE"]
+
+          text = re.sub(r'versionCode\s+\d+', f'versionCode {version_code}', text)
+          text = re.sub(r'versionName\s+"[^"]+"', f'versionName "{version}"', text)
+
+          signing_block = """
+          signingConfigs {
+              release {
+                  storeFile file(System.getenv("KEYSTORE_PATH"))
+                  storePassword System.getenv("KEYSTORE_PASSWORD")
+                  keyAlias System.getenv("KEY_ALIAS")
+                  keyPassword System.getenv("KEY_PASSWORD")
+              }
+          }
+          """
+
+          if "signingConfigs" not in text:
+              text = text.replace("buildTypes {", signing_block + "\n    buildTypes {", 1)
+
+          text = re.sub(
+              r'(buildTypes\s*\{\s*release\s*\{)',
+              r'\1\n            signingConfig signingConfigs.release',
+              text,
+              count=1,
+          )
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(text)
+          print("Patched android/app/build.gradle with release signing config.")
+          PYEOF
+
+          # Add hardware vibrate & internet permissions for Expressive haptics and GitHub update checks
+          python3 - <<'PYEOF'
+          path = "android/app/src/main/AndroidManifest.xml"
+          with open(path, "r", encoding="utf-8") as f:
+              xml = f.read()
+          perms = [
+              '<uses-permission android:name="android.permission.INTERNET" />',
+              '<uses-permission android:name="android.permission.VIBRATE" />',
+          ]
+          missing = [p for p in perms if p not in xml]
+          if missing:
+              xml = xml.replace("</manifest>", "    " + "\n    ".join(missing) + "\n</manifest>")
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(xml)
+          print("Ensured AndroidManifest permissions.")
+          PYEOF
+
+          # Compile & sign release APK
+          chmod +x android/gradlew
+          (cd android && ./gradlew assembleRelease --no-daemon --stacktrace)
+
+          RAW_APK="$(find android/app/build/outputs/apk/release -name '*release*.apk' ! -name '*unsigned*' | head -n 1)"
+          if [ -z "$RAW_APK" ] || [ ! -f "$RAW_APK" ]; then
+            echo "::error::Signed release APK was not generated."
+            ls -la android/app/build/outputs/apk/release || true
+            exit 1
+          fi
+
+          # Verify APK signature using apksigner from build-tools
+          APKSIGNER="$(find "$ANDROID_SDK/build-tools" -name apksigner | sort -V | tail -n 1 || true)"
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose "$RAW_APK" | head -n 10
+          fi
+
+          mkdir -p release-artifacts
+          SIGNED_APK="release-artifacts/TBD-Flow-${VERSION}.apk"
+          cp "$RAW_APK" "$SIGNED_APK"
+          sha256sum "$SIGNED_APK" > "${SIGNED_APK}.sha256"
+          echo "Created signed Android APK: $SIGNED_APK"
+
+      - name: Verify APK artifact exists
+        run: |
+          set -euo pipefail
+          ls -lh release-artifacts
+          test -n "$(find release-artifacts -name '*.apk')"
+
+      - name: Generate update.json feed with changelog
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import json, os, datetime, pathlib
+          version = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          apk_name = f"TBD-Flow-{version}.apk"
+          apk_path = pathlib.Path("release-artifacts") / apk_name
+          apk_size = apk_path.stat().st_size if apk_path.exists() else 0
+          changelog = []
+          root_manifest = pathlib.Path("update.json")
+          if root_manifest.exists():
+              try:
+                  old = json.loads(root_manifest.read_text(encoding="utf-8"))
+                  if isinstance(old.get("changelog"), list):
+                      changelog = [str(x).strip() for x in old["changelog"] if str(x).strip()]
+              except Exception:
+                  pass
+          data = {
+              "version": version,
+              "tag": tag,
+              "publishedAt": datetime.date.today().isoformat(),
+              "url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "apkName": apk_name,
+              "apkUrl": f"https://github.com/{repo}/releases/download/{tag}/{apk_name}",
+              "apkSize": apk_size,
+              "changelog": changelog,
+          }
+          out = pathlib.Path("release-artifacts") / "update.json"
+          out.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+          print("Generated", out)
+          notes_path = pathlib.Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "release-notes.md"
+          if changelog:
+              notes_body = "## What's new in " + tag + "\n\n" + "\n".join(f"- {line}" for line in changelog) + "\n"
+              notes_path.write_text(notes_body, encoding="utf-8")
+              print("Generated", notes_path)
+          elif notes_path.exists():
+              notes_path.unlink()
+          PYEOF
+
+      - name: Publish signed APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Creating new GitHub Release $TAG..."
+            if [ -f "$NOTES_FILE" ]; then
+              gh release create "$TAG" \
+                --target "$GITHUB_SHA" \
+                --title "TBD Flow ${VERSION}" \
+                --notes-file "$NOTES_FILE" \
+                --latest
+            else
+              gh release create "$TAG" \
+                --target "$GITHUB_SHA" \
+                --title "TBD Flow ${VERSION}" \
+                --generate-notes \
+                --latest
+            fi
+          else
+            echo "Release $TAG already exists — updating release assets and notes..."
+            if [ -f "$NOTES_FILE" ]; then
+              gh release edit "$TAG" \
+                --title "TBD Flow ${VERSION}" \
+                --notes-file "$NOTES_FILE" \
+                --latest
+            fi
+          fi
+          gh release upload "$TAG" release-artifacts/* --clobber
+
+      - name: Upload signed APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tbd-flow-apk-${{ steps.meta.outputs.version }}
+          path: release-artifacts/*
+          if-no-files-found: error
+
+      - name: Shred temporary keystore file
+        if: always()
+        run: |
+          if [ -n "${KEYSTORE_PATH:-}" ] && [ -f "$KEYSTORE_PATH" ]; then
+            shred -u "$KEYSTORE_PATH" || rm -f "$KEYSTORE_PATH"
+          fi
